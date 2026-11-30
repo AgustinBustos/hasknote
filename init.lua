@@ -1118,25 +1118,27 @@ end
 -- end)
 
 -- Vertical "find": like f<char> but across lines.
--- Reads one char, then jumps to the next word (scanning in the given direction)
--- that starts (or, for the uppercase variants, ends) with that char.
--- <leader>d / <leader>u = word starts, downward / upward.
--- <leader>D / <leader>U = word ends,   downward / upward.
+-- Reads two chars, then jumps to the next word (scanning in the given
+-- direction) that starts (or, for the uppercase variants, ends) with them.
+-- <leader>d / <leader>u = word starts, downward / upward (lands on 1st char).
+-- <leader>D / <leader>U = word ends,   downward / upward (lands on last char).
 -- ; repeats, , repeats reversed.
-local last_vf = nil -- { ch = <char>, dir = 1 or -1, edge = "start" | "end" }
+local last_vf = nil -- { ch = <2 chars>, dir = 1 or -1, edge = "start" | "end" }
 
--- All 0-indexed columns on `line` where `ch` begins (edge "start") or ends
--- (edge "end") a word/token, left to right.
+-- All 0-indexed landing columns on `line` where the string `ch` begins
+-- (edge "start") or ends (edge "end") a word/token, left to right.
+-- start -> column of ch's first char; end -> column of ch's last char.
 local function vf_word_cols(line, ch, edge)
 	local cols = {}
-	for p = 1, #line do
-		if line:sub(p, p) == ch then
+	local n = #ch
+	for p = 1, #line - n + 1 do
+		if line:sub(p, p + n - 1) == ch then
 			local prev = p > 1 and line:sub(p - 1, p - 1) or ""
-			local nxt = p < #line and line:sub(p + 1, p + 1) or ""
-			local starts = not prev:match("[%w_]")
-			local ends = not nxt:match("[%w_]")
-			if (edge == "start" and starts) or (edge == "end" and ends) then
+			local nxt = line:sub(p + n, p + n)
+			if edge == "start" and not prev:match("[%w_]") then
 				cols[#cols + 1] = p - 1
+			elseif edge == "end" and not nxt:match("[%w_]") then
+				cols[#cols + 1] = p + n - 2
 			end
 		end
 	end
@@ -1171,11 +1173,88 @@ local function vf_exec(ch, dir, edge)
 	end
 end
 
+-- Highlight every target *word* of the current vertical find in red, styled
+-- like / : VerticalFind mirrors Search (dark background, light text) and
+-- VerticalFindCur mirrors CurSearch (bright background, dark text) for the
+-- word the cursor is on. Cleared by <Esc> in normal mode, by f/t/F/T, on
+-- entering insert mode, or by starting a new vertical find.
+local function vf_set_hl()
+	vim.api.nvim_set_hl(0, "VerticalFind", { fg = "#eef1f8", bg = "#8b1e1e", default = true })
+	vim.api.nvim_set_hl(0, "VerticalFindCur", { fg = "#07080d", bg = "#ff8f8f", default = true })
+end
+vf_set_hl()
+vim.api.nvim_create_autocmd("ColorScheme", { callback = vf_set_hl })
+
+-- { win, ch, edge, id = <match id>, cur = <match id of the cursor word> }
+local vf_match = nil
+
+local function vf_del(win, id)
+	if id and vim.api.nvim_win_is_valid(win) then pcall(vim.fn.matchdelete, id, win) end
+end
+
+local function vf_clear()
+	if vf_match then
+		vf_del(vf_match.win, vf_match.id)
+		vf_del(vf_match.win, vf_match.cur)
+	end
+	vf_match = nil
+end
+
+-- Re-mark the target word under the cursor (if any) with VerticalFindCur.
+local function vf_update_cur()
+	if not vf_match or vim.api.nvim_get_current_win() ~= vf_match.win then return end
+	vf_del(vf_match.win, vf_match.cur)
+	vf_match.cur = nil
+	local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+	local line = vim.fn.getline(row)
+	for _, c in ipairs(vf_word_cols(line, vf_match.ch, vf_match.edge)) do
+		-- word span (0-indexed, inclusive): the matched chars plus the rest
+		-- of the word (to the right for start, to the left for end)
+		local n = #vf_match.ch
+		local s, e
+		if vf_match.edge == "start" then
+			s, e = c, c + n - 1
+			while line:sub(e + 2, e + 2):match("[%w_]") do e = e + 1 end
+		else
+			s, e = c - n + 1, c
+			while s > 0 and line:sub(s, s):match("[%w_]") do s = s - 1 end
+		end
+		if col >= s and col <= e then
+			vf_match.cur = vim.fn.matchaddpos("VerticalFindCur", { { row, s + 1, e - s + 1 } }, 11)
+			return
+		end
+	end
+end
+
+local function vf_highlight(ch, edge)
+	vf_clear()
+	-- Whole word: starts with `ch` (not preceded by a word char) or ends with
+	-- it (not followed by one). Same targets vf_word_cols picks.
+	local c = vim.fn.escape(ch, "\\")
+	local pat = edge == "start" and ("\\V\\C\\w\\@<!" .. c .. "\\w\\*")
+		or ("\\V\\C\\w\\@<!\\w\\*" .. c .. "\\w\\@!")
+	local win = vim.api.nvim_get_current_win()
+	vf_match = { win = win, ch = ch, edge = edge, id = vim.fn.matchadd("VerticalFind", pat, 10) }
+end
+
+vim.api.nvim_create_autocmd("CursorMoved", { callback = vf_update_cur })
+
+vim.keymap.set("n", "<Esc>", function()
+	vf_clear()
+	return "<Esc>"
+end, { expr = true })
+vim.api.nvim_create_autocmd("InsertEnter", { callback = vf_clear })
+
 local function vertical_find(dir, edge)
-	local ch = vim.fn.getcharstr()
-	if ch == "" or ch == "\27" then return end -- empty / <Esc> cancels
+	local c1 = vim.fn.getcharstr()
+	if c1 == "" or c1 == "\27" then return end -- empty / <Esc> cancels
+	local c2 = vim.fn.getcharstr()
+	if c2 == "" or c2 == "\27" then return end
+	local ch = c1 .. c2
 	last_vf = { ch = ch, dir = dir, edge = edge }
+	vf_highlight(ch, edge)
 	vf_exec(ch, dir, edge)
+	vf_update_cur()
 end
 
 vim.keymap.set("n", "<leader>d", function() vertical_find(1, "start") end)
@@ -1199,6 +1278,7 @@ end)
 for _, key in ipairs({ "f", "t", "F", "T" }) do
 	vim.keymap.set("n", key, function()
 		last_vf = nil
+		vf_clear()
 		return key
 	end, { expr = true })
 end
