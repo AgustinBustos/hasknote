@@ -1119,13 +1119,15 @@ end
 
 -- Vertical "find": like f<char> but across lines.
 -- Reads one char, then jumps to the next word (scanning in the given direction)
--- that starts *or* ends with that char, landing on that char.
--- <leader>d = downward, <leader>u = upward. n repeats, N repeats reversed.
-local last_vf = nil -- { ch = <char>, dir = 1 or -1 }
+-- that starts (or, for the uppercase variants, ends) with that char.
+-- <leader>d / <leader>u = word starts, downward / upward.
+-- <leader>D / <leader>U = word ends,   downward / upward.
+-- ; repeats, , repeats reversed.
+local last_vf = nil -- { ch = <char>, dir = 1 or -1, edge = "start" | "end" }
 
--- All 0-indexed columns on `line` where `ch` begins *or* ends a word/token,
--- left to right.
-local function vf_word_cols(line, ch)
+-- All 0-indexed columns on `line` where `ch` begins (edge "start") or ends
+-- (edge "end") a word/token, left to right.
+local function vf_word_cols(line, ch, edge)
 	local cols = {}
 	for p = 1, #line do
 		if line:sub(p, p) == ch then
@@ -1133,7 +1135,7 @@ local function vf_word_cols(line, ch)
 			local nxt = p < #line and line:sub(p + 1, p + 1) or ""
 			local starts = not prev:match("[%w_]")
 			local ends = not nxt:match("[%w_]")
-			if starts or ends then
+			if (edge == "start" and starts) or (edge == "end" and ends) then
 				cols[#cols + 1] = p - 1
 			end
 		end
@@ -1144,12 +1146,12 @@ end
 -- Jump to the next word-start/word-end matching `ch` after the cursor (dir 1) or before
 -- it (dir -1). Walks within a line too, so multiple matches per line are all
 -- reachable (e.g. both p-words in "profile performance").
-local function vf_exec(ch, dir)
+local function vf_exec(ch, dir, edge)
 	local cur = vim.api.nvim_win_get_cursor(0)
 	local row, col = cur[1], cur[2]
 	local last = vim.api.nvim_buf_line_count(0)
 	for i = row, (dir > 0 and last or 1), dir do
-		local cols = vf_word_cols(vim.fn.getline(i), ch)
+		local cols = vf_word_cols(vim.fn.getline(i), ch, edge)
 		if dir > 0 then
 			for _, c in ipairs(cols) do
 				if i > row or c > col then
@@ -1169,26 +1171,28 @@ local function vf_exec(ch, dir)
 	end
 end
 
-local function vertical_find(dir)
+local function vertical_find(dir, edge)
 	local ch = vim.fn.getcharstr()
 	if ch == "" or ch == "\27" then return end -- empty / <Esc> cancels
-	last_vf = { ch = ch, dir = dir }
-	vf_exec(ch, dir)
+	last_vf = { ch = ch, dir = dir, edge = edge }
+	vf_exec(ch, dir, edge)
 end
 
-vim.keymap.set("n", "<leader>d", function() vertical_find(1) end)
-vim.keymap.set("n", "<leader>u", function() vertical_find(-1) end)
+vim.keymap.set("n", "<leader>d", function() vertical_find(1, "start") end)
+vim.keymap.set("n", "<leader>u", function() vertical_find(-1, "start") end)
+vim.keymap.set("n", "<leader>D", function() vertical_find(1, "end") end)
+vim.keymap.set("n", "<leader>U", function() vertical_find(-1, "end") end)
 
 -- Repeat the last vertical find with ; / , . These coexist with the native
 -- ; / , (repeat f/t/F/T): they only take over while a vertical find is the
 -- most recent motion; otherwise they fall through to normal f/t-repeat.
 -- Using f/t/F/T clears last_vf so ; and , take back over for horizontal finds.
 vim.keymap.set("n", ";", function()
-	if last_vf then vf_exec(last_vf.ch, last_vf.dir)
+	if last_vf then vf_exec(last_vf.ch, last_vf.dir, last_vf.edge)
 	else vim.cmd("normal! ;") end
 end)
 vim.keymap.set("n", ",", function()
-	if last_vf then vf_exec(last_vf.ch, -last_vf.dir)
+	if last_vf then vf_exec(last_vf.ch, -last_vf.dir, last_vf.edge)
 	else vim.cmd("normal! ,") end
 end)
 
@@ -1198,6 +1202,14 @@ for _, key in ipairs({ "f", "t", "F", "T" }) do
 		return key
 	end, { expr = true })
 end
+
+-- Subtle highlight on the cursor's line, only while in normal mode.
+vim.o.cursorline = true
+vim.api.nvim_create_autocmd({ "ModeChanged", "WinEnter", "BufEnter" }, {
+	callback = function()
+		vim.wo.cursorline = vim.api.nvim_get_mode().mode:sub(1, 1) == "n"
+	end,
+})
 
 vim.filetype.add({
   extension = {
@@ -1235,24 +1247,25 @@ vim.api.nvim_create_autocmd("FileType", {
   end,
 })
 
--- Auto-commit + push the job todo file on every :w (that file only)
-local todo_file = vim.fn.expand("~/Documents/job/do/todo")
-local todo_dir = vim.fn.fnamemodify(todo_file, ":h")
+-- Auto-commit + push the job todo and quick files on every :w (those files only)
+local todo_dir = vim.fn.expand("~/Documents/job/do")
 
 vim.api.nvim_create_autocmd("BufWritePost", {
-  pattern = todo_file,
+  pattern = { todo_dir .. "/todo", todo_dir .. "/quick" },
   callback = function()
+    local todo_file = vim.fn.expand("<afile>:p")
+    local name = vim.fn.fnamemodify(todo_file, ":t")
     vim.system(
       { "git", "-C", todo_dir, "add", "--", todo_file },
       { text = true },
       function(add)
         if add.code ~= 0 then
           vim.schedule(function()
-            vim.notify("todo: git add failed\n" .. (add.stderr or ""), vim.log.levels.ERROR)
+            vim.notify(name .. ": git add failed\n" .. (add.stderr or ""), vim.log.levels.ERROR)
           end)
           return
         end
-        local msg = "todo: " .. os.date("%Y-%m-%d %H:%M:%S")
+        local msg = name .. ": " .. os.date("%Y-%m-%d %H:%M:%S")
         vim.system(
           { "git", "-C", todo_dir, "commit", "-q", "-m", msg },
           { text = true },
@@ -1265,9 +1278,9 @@ vim.api.nvim_create_autocmd("BufWritePost", {
               function(push)
                 vim.schedule(function()
                   if push.code == 0 then
-                    vim.notify("todo: pushed", vim.log.levels.INFO)
+                    vim.notify(name .. ": pushed", vim.log.levels.INFO)
                   else
-                    vim.notify("todo: push failed\n" .. (push.stderr or ""), vim.log.levels.ERROR)
+                    vim.notify(name .. ": push failed\n" .. (push.stderr or ""), vim.log.levels.ERROR)
                   end
                 end)
               end
@@ -1277,6 +1290,20 @@ vim.api.nvim_create_autocmd("BufWritePost", {
       end
     )
   end,
+})
+
+-- For todo/quick: :w always writes (no "file has been changed since reading it" prompt),
+-- then fires BufWritePost so the commit + push above still runs. Buffer content wins.
+vim.api.nvim_create_autocmd("BufWriteCmd", {
+  pattern = { todo_dir .. "/todo", todo_dir .. "/quick" },
+  callback = function(ev)
+    vim.cmd("noautocmd write!")
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = ev.buf })
+  end,
+})
+vim.api.nvim_create_autocmd("FileChangedShell", {
+  pattern = { todo_dir .. "/todo", todo_dir .. "/quick" },
+  callback = function() vim.v.fcs_choice = "" end,
 })
 
 ---------------------------------------------------------------------------------------
