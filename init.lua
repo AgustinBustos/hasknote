@@ -1158,7 +1158,7 @@ local function vf_exec(ch, dir, edge)
 			for _, c in ipairs(cols) do
 				if i > row or c > col then
 					vim.api.nvim_win_set_cursor(0, { i, c })
-					return
+					return true
 				end
 			end
 		else
@@ -1166,11 +1166,12 @@ local function vf_exec(ch, dir, edge)
 				local c = cols[j]
 				if i < row or c < col then
 					vim.api.nvim_win_set_cursor(0, { i, c })
-					return
+					return true
 				end
 			end
 		end
 	end
+	return false
 end
 
 -- Highlight every target *word* of the current vertical find in red, styled
@@ -1245,16 +1246,44 @@ vim.keymap.set("n", "<Esc>", function()
 end, { expr = true })
 vim.api.nvim_create_autocmd("InsertEnter", { callback = vf_clear })
 
+-- How long (ms) after the first letter a second one still counts as part of
+-- the find. Keys pressed later, or ; , <Esc> etc., act as normal commands.
+local vf_refine_ms = 500
+
+-- Wait up to `ms` for a key; return it, or nil on timeout.
+local function vf_getchar_timeout(ms)
+	if not vim.wait(ms, function() return vim.fn.getchar(1) ~= 0 end, 10) then return nil end
+	return vim.fn.getcharstr()
+end
+
+local function vf_run(ch, dir, edge)
+	last_vf = { ch = ch, dir = dir, edge = edge }
+	vf_highlight(ch, edge)
+	local moved = vf_exec(ch, dir, edge)
+	vf_update_cur()
+	return moved
+end
+
+-- <leader>d x jumps right away as a one-letter find (; , repeat it). If a
+-- second letter follows quickly, the find is redone from the original spot
+-- with both letters. If that pair has no match, or the key isn't a letter,
+-- the key is passed through as a normal command.
 local function vertical_find(dir, edge)
 	local c1 = vim.fn.getcharstr()
 	if c1 == "" or c1 == "\27" then return end -- empty / <Esc> cancels
-	local c2 = vim.fn.getcharstr()
-	if c2 == "" or c2 == "\27" then return end
-	local ch = c1 .. c2
-	last_vf = { ch = ch, dir = dir, edge = edge }
-	vf_highlight(ch, edge)
-	vf_exec(ch, dir, edge)
-	vf_update_cur()
+	local origin = vim.api.nvim_win_get_cursor(0)
+	vf_run(c1, dir, edge)
+	vim.cmd("redraw")
+
+	local c2 = vf_getchar_timeout(vf_refine_ms)
+	if not c2 then return end
+	if c2:match("^[%w_]$") then
+		vim.api.nvim_win_set_cursor(0, origin)
+		if vf_run(c1 .. c2, dir, edge) then return end
+		-- no two-letter match: redo the one-letter find, then run the key
+		vf_run(c1, dir, edge)
+	end
+	vim.api.nvim_feedkeys(c2, "m", false)
 end
 
 vim.keymap.set("n", "<leader>d", function() vertical_find(1, "start") end)
